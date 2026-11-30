@@ -54,17 +54,47 @@ change-detection warnings (e.g. "cable moved?"). The identity model:
    horizontal arrangement, and the main display is a MAG.
 2. Build the plan (toggle: virtual-left -> (0,0)+main, virtual-right ->
    (-2560,0); repair: geometry unchanged).
-3. Pre-read the wallpaper list (System Events) for the "others untouched"
-   baseline; the desktop-slot ordering rule is re-derived from live geometry
-   (measured: bottom-most display first, then left-to-right).
+3. Pre-read per-display wallpapers for the "others untouched" baseline —
+   from the independent wallpaper truth when available (see below), else
+   from the System Events list under a fallback rule.
 4. Apply geometry (+ refresh) atomically via one CG transaction
    (`CGBeginDisplayConfiguration` / `CGConfigureDisplayOrigin` /
-   `CGCompleteDisplayConfiguration(.forSession)`), then set the two MAG
-   wallpaper slots to their canonical wallpapers.
-5. Fight loop: WallpaperAgent re-applies its memory for a few seconds after a
-   reconfiguration, so the script re-reads and re-sets until a clean read.
+   `CGCompleteDisplayConfiguration(.forSession)`).
+5. Wallpaper pass: derive the ACTUAL "desktop N" order from two independent
+   facts (per-slot AppleScript list + per-position truth), set each MAG to
+   its canonical wallpaper via that order, then fight the wallpaper agent —
+   re-deriving the order and re-checking the truth on every pass until the
+   truth matches. If both MAGs show the same file (order ambiguous), slot 1
+   is probed with the other wallpaper once to break the ambiguity.
 6. Final verification: geometry, main flag, refresh, wallpaper on every
-   display, and that every non-MAG display is byte-for-byte untouched.
+   display (truth-preferred), and that every non-MAG display is untouched.
+
+## Wallpaper truth (why no slot-order rule is trusted)
+
+The legacy `get picture of every desktop` / `set picture of desktop N` API
+numbers desktops in an order that is **not a stable function of the display
+geometry**: it has been observed to flip after a wallpaper-agent timeline
+rebuild (e.g. a client disconnect) with no geometry change at all. Every
+rule-based mapping (left-to-right, main-first, id order…) verified as "OK"
+in one session and silently swapped the screens in another — and a list
+readback can never catch it, because set and readback share the same wrong
+mapping (permutation invariance).
+
+So the script verifies against an independent ground truth:
+
+- **Per-position wallpapers:** the live wallpaper store
+  (`~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`)
+  maps each display UUID to its current file.
+- **UUID -> position:** the WallpaperAgent log (frame lines), queried with a
+  2 h window; the result is cached in `sides.json` (`uuid_pos`, 24 h TTL)
+  so steady-state runs make no log query.
+- **The desktop order itself** is derived per pass by matching the per-slot
+  list against the per-position truth.
+
+If the truth sources are unavailable (no recent log events, no cache), the
+script falls back to a named slot rule (`mainFirstThenYDescXAsc` by default)
+and says so explicitly in the output ("unverified") — it never claims a
+truth-based verification it did not perform.
 
 ## Usage
 

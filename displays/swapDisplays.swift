@@ -109,6 +109,160 @@ func setDesktopPicture(_ index1Based: Int, _ path: String) -> Bool {
     return r.ok
 }
 
+// MARK: - Independent wallpaper truth (wallpaper store + WallpaperAgent log)
+// The AppleScript list and its slot-order rule share one mapping: a wrong rule
+// verifies as "OK" while the screens are swapped (permutation invariance).
+// The store (UUID -> file) + agent log (UUID -> frame) is an independent
+// position -> file ground truth that breaks that invariance.
+
+func storeWallpapers() -> (byUuid: [String: String], systemDefault: String?) {
+    let path = HOME + "/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+          let displays = obj["Displays"] as? [String: Any] else { return ([:], nil) }
+    func fileOf(_ entry: Any?) -> String? {
+        guard let e = entry as? [String: Any], let desk = e["Desktop"] as? [String: Any],
+              let content = desk["Content"] as? [String: Any],
+              let choices = content["Choices"] as? [[String: Any]] else { return nil }
+        for ch in choices {
+            if let files = ch["Files"] as? [String] {
+                for f in files {
+                    let decoded = f.replacingOccurrences(of: "%20", with: " ")
+                    if decoded.hasSuffix(".png") { return decoded }
+                }
+            }
+            if let cfg = ch["Configuration"] as? Data {
+                // bplist strings are length-prefixed, not quote-terminated:
+                // after "file://" collect the run of printable ASCII.
+                let bytes = [UInt8](cfg)
+                var i = 0
+                while i + 7 < bytes.count {
+                    if bytes[i] == 0x66, bytes[i+1] == 0x69, bytes[i+2] == 0x6C, bytes[i+3] == 0x65,
+                       bytes[i+4] == 0x3A, bytes[i+5] == 0x2F, bytes[i+6] == 0x2F { // "file://"
+                        var j = i + 7
+                        while j < bytes.count, bytes[j] >= 0x20, bytes[j] <= 0x7E { j += 1 }
+                        if let s = String(bytes: bytes[(i+7)..<j], encoding: .utf8), s.hasSuffix(".png") {
+                            return s.replacingOccurrences(of: "%20", with: " ")
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        return nil
+    }
+    var byUuid: [String: String] = [:]
+    for (uuid, e) in displays {
+        if (e as? [String: Any])?["Type"] as? String == "individual", let f = fileOf(e) {
+            byUuid[uuid] = f
+        }
+    }
+    return (byUuid, fileOf(obj["SystemDefault"]))
+}
+
+/// Latest known frame per display UUID from the WallpaperAgent log.
+/// `log show` takes tens of seconds — budget 90 s, best-effort.
+func agentLogUUIDFrames(window: String = "2h") -> (frames: [String: (Int32, Int32)], lastSeen: [String: String])? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+    p.arguments = ["show", "--last", window, "--predicate", "process == \"WallpaperAgent\"", "--style", "compact"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return nil }
+    let outData = pipe.fileHandleForReading.readDataToEndOfFile()
+    let sem = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in sem.signal() }
+    if sem.wait(timeout: .now() + 180) != .success { p.terminate(); return nil }
+    guard p.terminationStatus == 0 else { return nil }
+    let text = String(decoding: outData, as: UTF8.self)
+    var frames: [String: (Int32, Int32)] = [:]
+    var lastSeen: [String: String] = [:]
+    for line in text.components(separatedBy: "\n") {
+        guard let idR = line.range(of: "id: "),
+              let dashR = line.range(of: " - [frame: ") else { continue }
+        let uuid = String(line[idR.upperBound..<dashR.lowerBound]).trimmingCharacters(in: .whitespaces)
+        guard uuid.range(of: "^[0-9A-F-]{36}$", options: .regularExpression) != nil else { continue }
+        // latest frame = the LAST "[frame: (x, y, ...)" on the line (destination of '->')
+        let parts = line.components(separatedBy: " - [frame: ")
+        guard parts.count >= 2, let last = parts.last,
+              let paren = last.range(of: "("), let close = last.range(of: ")") else { continue }
+        let nums = last[paren.upperBound..<close.lowerBound]
+            .components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        // frame values are doubles in the log: "(-2560.0, 0.0, 2560.0, 1440.0, ...)"
+        guard nums.count >= 2, let xd = Double(nums[0]), let yd = Double(nums[1]) else { continue }
+        frames[uuid] = (Int32(xd), Int32(yd))
+        // fixed-width leading timestamp "YYYY-MM-DD HH:MM:SS.uuu" sorts chronologically
+        if line.count >= 23 { lastSeen[uuid] = String(line.prefix(23)) }
+    }
+    return frames.isEmpty ? nil : (frames, lastSeen)
+}
+
+/// position "x,y" -> wallpaper file, for every active external display.
+/// nil when any display cannot be attributed (incomplete truth).
+///
+/// UUID -> position comes from the WallpaperAgent log (fresh events); a cache
+/// in the state file covers quiet periods with no recent log events. Files
+/// come from the LIVE wallpaper store, so the truth is current either way.
+func wallpaperTruth(all: [Disp], st: SideState?) -> (truth: [String: String], cache: [String: String], source: String)? {
+    let (byUuid, sysDef) = storeWallpapers()
+    guard !byUuid.isEmpty else { return nil }
+    let actives = all.filter { !$0.isBuiltin }
+    guard !actives.isEmpty else { return nil }
+    // Cache path: the mapping must be exact (one candidate per display).
+    func coverStrict(_ m: [String: (Int32, Int32, Int32, Int32)]) -> [String: String]? {
+        var t: [String: String] = [:]
+        for d in actives {
+            var cands: [String] = []
+            for (uuid, f) in m where f.0 == d.x && f.1 == d.y && f.2 == d.w && f.3 == d.h { cands.append(uuid) }
+            guard cands.count == 1 else { return nil }
+            t["\(d.x),\(d.y)"] = byUuid[cands[0]] ?? sysDef
+        }
+        return t
+    }
+    // Log path: stale UUIDs from old connections may share a position — the
+    // most recently seen wins. Returns the truth AND the chosen uuid per
+    // display (so the cache only ever holds unambiguous winners).
+    func coverLatest(_ m: [String: (Int32, Int32, Int32, Int32)], seen: [String: String]) -> (t: [String: String], chosen: [String: (Int32, Int32, Int32, Int32)])? {
+        var t: [String: String] = [:]
+        var chosen: [String: (Int32, Int32, Int32, Int32)] = [:]
+        for d in actives {
+            var best: (uuid: String, s: String)? = nil
+            for (uuid, f) in m where f.0 == d.x && f.1 == d.y && f.2 == d.w && f.3 == d.h {
+                let s = seen[uuid] ?? ""
+                if best == nil || s > best!.s { best = (uuid, s) }
+            }
+            guard let b = best else { return nil }
+            t["\(d.x),\(d.y)"] = byUuid[b.uuid] ?? sysDef
+            chosen[b.uuid] = (d.x, d.y, d.w, d.h)
+        }
+        return (t, chosen)
+    }
+    // Fast path: cached uuid -> "x,y,w,h" (valid for 24 h, no log query).
+    if let st, st.uuidPosEpoch > 0,
+       Date().timeIntervalSince1970 - Double(st.uuidPosEpoch) < 86400 {
+        var m: [String: (Int32, Int32, Int32, Int32)] = [:]
+        for (u, s) in st.uuidPos {
+            let p = s.components(separatedBy: ",").compactMap { Int32($0) }
+            if p.count == 4 { m[u] = (p[0], p[1], p[2], p[3]) }
+        }
+        if let t = coverStrict(m) {
+            return (t, m.mapValues { "\($0.0),\($0.1),\($0.2),\($0.3)" }, "cached uuid map + live wallpaper store")
+        }
+    }
+    // Slow path: agent log (2 h window) — also refreshes the cache.
+    if let log = agentLogUUIDFrames() {
+        var m: [String: (Int32, Int32, Int32, Int32)] = [:]
+        for d in actives {
+            for (uuid, f) in log.frames where f == (d.x, d.y) { m[uuid] = (d.x, d.y, d.w, d.h) }
+        }
+        if let (t, chosen) = coverLatest(m, seen: log.lastSeen) {
+            return (t, chosen.mapValues { "\($0.0),\($0.1),\($0.2),\($0.3)" }, "agent log (2h) + live wallpaper store")
+        }
+    }
+    return nil
+}
+
 // MARK: - IORegistry parsing
 /// Leading-run width of the ioreg tree prefix (chars " |+-\\").
 func pwidth(_ s: String) -> Int {
@@ -294,7 +448,11 @@ func classify(_ all: [Disp],
 struct SideState {
     var sides: [String: String] = [:]   // portKey -> "left"/"right"
     var serials: [String: String] = [:] // portKey -> serial at anchor time (change detection)
+    var slotRule: String?               // SlotOrder case name confirmed by wallpaper truth
+    var uuidPos: [String: String] = [:] // display UUID -> "x,y,w,h" (cache for wallpaper truth)
     var anchoredEpoch: Int = 0
+    var slotEpoch: Int = 0
+    var uuidPosEpoch: Int = 0
 }
 
 func loadState() -> SideState? {
@@ -303,15 +461,23 @@ func loadState() -> SideState? {
     var st = SideState()
     st.sides = (obj["sides"] as? [String: String]) ?? [:]
     st.serials = (obj["serials"] as? [String: String]) ?? [:]
+    st.slotRule = obj["slot_rule"] as? String
+    st.uuidPos = (obj["uuid_pos"] as? [String: String]) ?? [:]
     st.anchoredEpoch = (obj["anchored_epoch"] as? Int) ?? 0
+    st.slotEpoch = (obj["slot_epoch"] as? Int) ?? 0
+    st.uuidPosEpoch = (obj["uuid_pos_epoch"] as? Int) ?? 0
     return st.sides.isEmpty ? nil : st
 }
 
 func saveState(_ st: SideState) -> Bool {
-    let obj: [String: Any] = ["version": 2,
+    var obj: [String: Any] = ["version": 2,
                               "anchored_epoch": st.anchoredEpoch,
+                              "slot_epoch": st.slotEpoch,
                               "sides": st.sides,
                               "serials": st.serials]
+    if let r = st.slotRule { obj["slot_rule"] = r }
+    if !st.uuidPos.isEmpty { obj["uuid_pos"] = st.uuidPos }
+    if st.uuidPosEpoch > 0 { obj["uuid_pos_epoch"] = st.uuidPosEpoch }
     guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return false }
     do {
         try FileManager.default.createDirectory(atPath: STATE_DIR, withIntermediateDirectories: true)
@@ -340,10 +506,24 @@ func magLabel(_ d: Disp, state: SideState?) -> String {
 }
 
 // MARK: - Slot ordering for "get picture of every desktop"
-/// Measured on this Mac: bottom-most display first (largest origin.y), then
-/// left-to-right (origin.x ascending). Re-derived from live geometry per run.
+/// The list order is configuration-dependent (macOS 27, measured 2026-11-30:
+/// in the 2-display same-row state it is MAIN-FIRST, not left-to-right). It is
+/// never trusted blindly: the empirically determined slot map is persisted in
+/// the state file and independent truth (store + agent log) re-verifies it
+/// after every run. The rule below is only the fallback for first runs.
 enum SlotOrder: Int, CaseIterable {
     case yDescXAsc, xAscYDesc, mainFirstThenYDescXAsc, idAsc, idDesc
+
+    var caseName: String {
+        switch self {
+        case .yDescXAsc: return "yDescXAsc"
+        case .xAscYDesc: return "xAscYDesc"
+        case .mainFirstThenYDescXAsc: return "mainFirstThenYDescXAsc"
+        case .idAsc: return "idAsc"
+        case .idDesc: return "idDesc"
+        }
+    }
+    static func named(_ s: String) -> SlotOrder? { allCases.first { $0.caseName == s } }
 
     func apply(_ ds: [Disp]) -> [Disp] {
         switch self {
@@ -361,7 +541,23 @@ enum SlotOrder: Int, CaseIterable {
         }
     }
 }
-let PRIMARY_RULE: SlotOrder = .yDescXAsc
+let PRIMARY_RULE: SlotOrder = .mainFirstThenYDescXAsc
+
+// MARK: - Desktop slot resolution
+/// The truth-confirmed rule persisted in the state file, else the default.
+/// (The slot order is a function of the current layout — e.g. which display
+/// is main — so we persist the RULE, not a fixed port->slot map.)
+func effectiveRule(_ st: SideState?) -> SlotOrder {
+    if let st, let name = st.slotRule, let r = SlotOrder.named(name) { return r }
+    return PRIMARY_RULE
+}
+
+/// 1-based desktop index of a display under a rule applied to ds.
+func slotOf(_ d: Disp, ds: [Disp], rule: SlotOrder) -> Int {
+    let ordered = rule.apply(ds)
+    if let j = ordered.firstIndex(where: { $0.id == d.id }) { return j + 1 }
+    return 1
+}
 
 // MARK: - Plan
 /// Toggle: virtual-left MAG -> (0,0) + main; virtual-right MAG -> (-2560,0).
@@ -485,16 +681,38 @@ var cls = classify(all, dcpInfos: io.infos, roleToAddr: io.roleToAddr)
 if let problem = cls.problem { all = cls.displays; die(problem) }
 all = cls.displays
 let mags = all.filter { $0.isMag }
-let state = loadState()
+var state = loadState()
 
 // 2. --state: lenient report, no guard rails, exit.
 if stateOnly {
+    let rule = effectiveRule(state)
+    // Independent truth first — it drives the report (cached after the
+    // first log-sourced run, so it is fast in steady state).
+    var truthNow: [String: String]? = nil
+    var truthSource = ""
+    if let res = wallpaperTruth(all: all, st: state) {
+        truthNow = res.truth
+        truthSource = res.source
+        if res.source.hasPrefix("agent log"), let st = state {
+            var st2 = st
+            st2.uuidPos = res.cache
+            st2.uuidPosEpoch = Int(Date().timeIntervalSince1970)
+            if saveState(st2) { state = st2 }
+        }
+    }
     let list = wallpaperList() ?? []
     var perId: [CGDirectDisplayID: String] = [:]
-    for (i, d) in PRIMARY_RULE.apply(all).enumerated() where i < list.count { perId[d.id] = list[i] }
+    for d in all {
+        if let w = truthNow?["\(d.x),\(d.y)"] {
+            perId[d.id] = w
+        } else {
+            let i = slotOf(d, ds: all, rule: rule) - 1
+            if i >= 0, i < list.count { perId[d.id] = list[i] }
+        }
+    }
     print("== swapDisplays: current state ==")
     for d in all { print(reportLine(d, wp: perId[d.id], state: state)) }
-    print("slot order: \(String(describing: PRIMARY_RULE)) (measured rule)")
+    print("wallpaper source: " + (truthNow != nil ? truthSource : "list readback under fallback rule \(rule.caseName) (truth unavailable)"))
     if mags.count == 2, mags.allSatisfy({ $0.y == 0 }) {
         for d in mags {
             let expect = canonicalWallpaper(d.id, all)
@@ -570,9 +788,28 @@ guard list.count == all.count else {
     die("wallpaper list has \(list.count) entries but CG sees \(all.count) displays — " +
         "state is inconsistent (reconnecting?). No changes made; retry in a few seconds.")
 }
-// Pre-run per-display wallpapers under the measured slot rule.
+// Pre-run per-display wallpapers. Prefer the independent truth (position ->
+// file, immune to the unstable desktop order); fall back to list + rule.
+let rule = effectiveRule(state)
+var truthBefore: [String: String]? = nil
+if let res = wallpaperTruth(all: all, st: state) {
+    truthBefore = res.truth
+    if res.source.hasPrefix("agent log"), let st = state {
+        var st2 = st
+        st2.uuidPos = res.cache
+        st2.uuidPosEpoch = Int(Date().timeIntervalSince1970)
+        if saveState(st2) { state = st2 }
+    }
+}
 var wpBefore: [CGDirectDisplayID: String] = [:]
-for (i, d) in PRIMARY_RULE.apply(all).enumerated() where i < list.count { wpBefore[d.id] = list[i] }
+if let tb = truthBefore {
+    for d in all { if let w = tb["\(d.x),\(d.y)"] { wpBefore[d.id] = w } }
+} else {
+    for d in all {
+        let i = slotOf(d, ds: all, rule: rule) - 1
+        if i >= 0, i < list.count { wpBefore[d.id] = list[i] }
+    }
+}
 var boundsBefore: [CGDirectDisplayID: (Int32, Int32)] = [:]
 for d in others { boundsBefore[d.id] = (d.x, d.y) }
 
@@ -595,12 +832,12 @@ if plan.toggle {
     for i in post.indices where post[i].id == plan.toOrigin.id { post[i].x = 0; post[i].y = 0; post[i].main = true }
     for i in post.indices where post[i].id == plan.toLeft.id { post[i].x = -MAG_W; post[i].y = 0; post[i].main = false }
 }
-for (i, d) in PRIMARY_RULE.apply(post).enumerated() {
+for d in post {
     if d.isMag {
         let target = canonicalWallpaper(d.id, post)!
-        print("  wallpaper: desktop \(i + 1) (id \(d.id), \(d.x == 0 && d.y == 0 ? "virtual right" : (d.x == -MAG_W ? "virtual left" : "virtual \(d.x)"))) <- \((target as NSString).lastPathComponent)")
+        print("  wallpaper: id \(d.id) (virtual \(d.x == 0 && d.y == 0 ? "right" : (d.x == -MAG_W ? "left" : "\(d.x)"))) <- \((target as NSString).lastPathComponent)  [desktop slot is derived at runtime]")
     } else {
-        print("  wallpaper: desktop \(i + 1) (id \(d.id), \(d.name)) — untouched")
+        print("  wallpaper: id \(d.id) (\(d.name)) — untouched")
     }
 }
 if let st = state, let preSide = all.first(where: { $0.x == 0 && $0.y == 0 })?.portKey.flatMap({ st.sides[$0] }) {
@@ -646,44 +883,172 @@ if plan.toggle {
     }
 }
 
-// 8. Apply wallpapers (MAG slots only), then fight the wallpaper agent.
-let orderedAfter = PRIMARY_RULE.apply(all2)
-for (i, d) in orderedAfter.enumerated() where d.isMag {
-    guard let target = canonicalWallpaper(d.id, all2) else { continue }
-    if !setDesktopPicture(i + 1, target) {
-        print("[swapDisplays] WARNING: setting desktop \(i + 1) to \((target as NSString).lastPathComponent) did not report success")
+// 8. Apply wallpapers via the DERIVED desktop order, then fight the wallpaper
+// agent until the INDEPENDENT TRUTH matches.
+//
+// The legacy "desktop N" enumeration is NOT a stable function of the display
+// geometry: the wallpaper agent has been observed re-sorting it (the order
+// flipped after a client-disconnect timeline rebuild, with no geometry
+// change at all). So no rule can be trusted in advance. Every pass instead
+// re-derives the order from two independent facts: the per-slot list
+// (AppleScript) and the per-position truth (wallpaper store + display UUIDs).
+// A named slot rule is kept only as an unverified fallback for when the
+// truth sources are unavailable.
+var truthProblems: [String] = []
+var truthNote = ""
+var truthResult: [String: String]? = nil
+
+/// Truth read that also keeps the state-file uuid->pos cache fresh
+/// (log-sourced results refresh it; the local `state` is kept in sync so
+/// later reads in this run hit the fast cached path).
+func freshTruth(_ ds: [Disp]) -> [String: String]? {
+    guard let res = wallpaperTruth(all: ds, st: state) else { return nil }
+    if res.source.hasPrefix("agent log"), let st = state {
+        var st2 = st
+        st2.uuidPos = res.cache
+        st2.uuidPosEpoch = Int(Date().timeIntervalSince1970)
+        if saveState(st2) { state = st2 }
+    }
+    return res.truth
+}
+
+/// display id -> 1-based desktop index, from truth (per-position files) and
+/// the per-slot list. Requires distinguishable per-display files — identical
+/// files make the order ambiguous (a probe is needed).
+func deriveSlotMap(ds: [Disp], truth: [String: String], list: [String]) -> [CGDirectDisplayID: Int]? {
+    guard list.count == ds.count else { return nil }
+    var m: [CGDirectDisplayID: Int] = [:]
+    for d in ds {
+        guard let tf = truth["\(d.x),\(d.y)"] else { return nil }
+        let hits = (0..<list.count).filter { list[$0] == tf }
+        guard hits.count == 1 else { return nil }
+        m[d.id] = hits[0] + 1
+    }
+    guard Set(m.values).count == m.count else { return nil }
+    return m
+}
+
+var slotMap: [CGDirectDisplayID: Int]? = nil
+for probeAttempt in 0..<2 {
+    if let t = freshTruth(all2), let l = wallpaperList(),
+       let m = deriveSlotMap(ds: all2, truth: t, list: l) {
+        slotMap = m
+        break
+    }
+    if probeAttempt == 0, others.isEmpty,
+       let l0 = wallpaperList(), !l0.isEmpty {
+        // Ambiguous: both MAGs show the same file. Probe slot 1 with the
+        // other canonical file to make the two displays distinguishable.
+        let probe = (l0[0] == LEFT_WP) ? RIGHT_WP : LEFT_WP
+        if setDesktopPicture(1, probe) {
+            Thread.sleep(forTimeInterval: 3)
+            if let t2 = freshTruth(all2), let l2 = wallpaperList(),
+               let m = deriveSlotMap(ds: all2, truth: t2, list: l2) {
+                slotMap = m
+            }
+        }
     }
 }
 
-var stabilized = false
-var lastList: [String]? = nil
-for _ in 0..<FIGHT_ITERS {
-    Thread.sleep(forTimeInterval: FIGHT_DELAY_S)
-    guard let l = wallpaperList(), l.count == all2.count else { continue }
-    lastList = l
-    let ordered = PRIMARY_RULE.apply(all2)
-    var ok = true
-    for (i, d) in ordered.enumerated() where i < l.count {
-        let w = l[i]
-        if d.isMag {
-            if let target = canonicalWallpaper(d.id, all2), w != target {
-                ok = false
-                _ = setDesktopPicture(i + 1, target)
-            }
-        } else if let pre = wpBefore[d.id], w != pre {
-            // Defensive: an other display's wallpaper changed — restore it.
-            ok = false
-            _ = setDesktopPicture(i + 1, pre)
+if let slotMap = slotMap {
+    // Apply via the derived order.
+    for d in all2 where d.isMag {
+        guard let s = slotMap[d.id] else { continue }
+        guard let target = canonicalWallpaper(d.id, all2) else { continue }
+        if !setDesktopPicture(s, target) {
+            print("[swapDisplays] WARNING: setting desktop \(s) to \((target as NSString).lastPathComponent) did not report success")
         }
     }
-    if ok { stabilized = true; break }
+    // Fight until the TRUTH (not the list) matches the targets. The desktop
+    // order can shift after a set, so re-derive it every pass.
+    var stabilized = false
+    for _ in 0..<FIGHT_ITERS {
+        Thread.sleep(forTimeInterval: FIGHT_DELAY_S)
+        guard let t = freshTruth(all2), let l = wallpaperList(), l.count == all2.count else { continue }
+        truthResult = t
+        let m = deriveSlotMap(ds: all2, truth: t, list: l)
+        var ok = true
+        for d in all2 {
+            guard let w = t["\(d.x),\(d.y)"] else { ok = false; continue }
+            if d.isMag {
+                guard let target = canonicalWallpaper(d.id, all2) else { continue }
+                if w != target {
+                    ok = false
+                    if let s = m?[d.id] ?? slotMap[d.id] { _ = setDesktopPicture(s, target) }
+                }
+            } else if let pre = wpBefore[d.id], w != pre, !list.contains(w) {
+                // Defensive: an other display's wallpaper changed — restore it.
+                ok = false
+                if let s = m?[d.id] ?? slotMap[d.id] { _ = setDesktopPicture(s, pre) }
+            }
+        }
+        if ok { stabilized = true; break }
+    }
+    guard stabilized else {
+        let secs = Int(Double(FIGHT_ITERS) * FIGHT_DELAY_S)
+        let cur = (truthResult.map { $0.values.sorted().joined(separator: " | ") } ?? "?")
+        die("wallpapers did not match the wallpaper truth within \(secs)s. Truth: \(cur). " +
+            "Geometry is already \(plan.toggle ? "swapped" : "unchanged"); check the displays and run again.")
+    }
+    truthNote = "independently verified against the wallpaper store + agent log"
+} else {
+    // Truth unavailable — fall back to the (unverified) slot rule.
+    truthNote = "(independent wallpaper truth unavailable — using the slot rule \(rule.caseName), unverified)"
+    print("[swapDisplays] WARNING: " + truthNote)
+    for d in all2 where d.isMag {
+        let i = slotOf(d, ds: all2, rule: rule)
+        guard let target = canonicalWallpaper(d.id, all2) else { continue }
+        if !setDesktopPicture(i, target) {
+            print("[swapDisplays] WARNING: setting desktop \(i) to \((target as NSString).lastPathComponent) did not report success")
+        }
+    }
+    var stabilized = false
+    var lastList: [String]? = nil
+    for _ in 0..<FIGHT_ITERS {
+        Thread.sleep(forTimeInterval: FIGHT_DELAY_S)
+        guard let l = wallpaperList(), l.count == all2.count else { continue }
+        lastList = l
+        var ok = true
+        for d in all2 {
+            let i0 = slotOf(d, ds: all2, rule: rule) - 1
+            guard i0 >= 0, i0 < l.count else { continue }
+            let w = l[i0]
+            if d.isMag {
+                if let target = canonicalWallpaper(d.id, all2), w != target {
+                    ok = false
+                    _ = setDesktopPicture(i0 + 1, target)
+                }
+            } else if let pre = wpBefore[d.id], w != pre {
+                ok = false
+                _ = setDesktopPicture(i0 + 1, pre)
+            }
+        }
+        if ok { stabilized = true; break }
+    }
+    guard stabilized else {
+        let secs = Int(Double(FIGHT_ITERS) * FIGHT_DELAY_S)
+        let cur = (lastList ?? []).joined(separator: " | ")
+        die("wallpapers did not stabilize within \(secs)s. Current list: \(cur). " +
+            "Geometry is already \(plan.toggle ? "swapped" : "unchanged"); check the displays and run again.")
+    }
 }
-guard stabilized else {
-    let secs = Int(Double(FIGHT_ITERS) * FIGHT_DELAY_S)
-    let cur = (lastList ?? []).joined(separator: " | ")
-    die("wallpapers did not stabilize within \(secs)s. Current list: \(cur). " +
-        "Geometry is already \(plan.toggle ? "swapped" : "unchanged"); check the displays and run again.")
+
+// 8b. Final independent check (the last fight iteration may have ended
+// without a fresh truth read).
+if truthResult == nil { truthResult = freshTruth(all2) }
+if let t = truthResult {
+    for d in all2 {
+        guard let w = t["\(d.x),\(d.y)"] else { continue }
+        if d.isMag {
+            if let expect = canonicalWallpaper(d.id, all2), w != expect {
+                truthProblems.append("id \(d.id) (port \(d.portKey ?? "?")): wallpaper truth says it shows \((w as NSString).lastPathComponent), expected \((expect as NSString).lastPathComponent)")
+            }
+        } else if let pre = wpBefore[d.id], w != pre, !list.contains(w) {
+            truthProblems.append("id \(d.id) (\(d.name)): wallpaper truth says it shows \((w as NSString).lastPathComponent), expected untouched \((pre as NSString).lastPathComponent)")
+        }
+    }
 }
+print("wallpaper verification: " + truthNote)
 
 // 9. Final verification.
 let io3 = freshIoreg()
@@ -692,8 +1057,14 @@ var cls3 = classify(all3, dcpInfos: io3?.infos ?? [:], roleToAddr: io3?.roleToAd
 all3 = cls3.displays
 let finalList = wallpaperList() ?? []
 var problems: [String] = []
+problems += truthProblems
+// Wallpaper values: truth first (independent of the slot rule), else list.
+func finalWp(_ d: Disp) -> String? {
+    if let t = truthResult, let w = t["\(d.x),\(d.y)"] { return w }
+    return wpOf(d, in: rule, list: finalList, ds: all3)
+}
 for d in all3 where d.isMag {
-    let w = wpOf(d, in: PRIMARY_RULE, list: finalList, ds: all3)
+    let w = finalWp(d)
     let expect = canonicalWallpaper(d.id, all3)
     if let expect, let w, w != expect {
         problems.append("id \(d.id): wallpaper is \(w), expected \(expect)")
@@ -717,12 +1088,12 @@ for d in all3 where !d.isMag {
     if let pre = boundsBefore[d.id], (d.x, d.y) != pre {
         problems.append("id \(d.id) (\(d.name)): position changed to (\(d.x), \(d.y)) — expected untouched at (\(pre.0), \(pre.1))")
     }
-    if let preW = wpBefore[d.id], let w = wpOf(d, in: PRIMARY_RULE, list: finalList, ds: all3), w != preW {
+    if let preW = wpBefore[d.id], let w = finalWp(d), w != preW {
         problems.append("id \(d.id) (\(d.name)): wallpaper changed to \(w) — expected untouched (\(preW))")
     }
 }
 
-for d in all3 { print(reportLine(d, wp: wpOf(d, in: PRIMARY_RULE, list: finalList, ds: all3), state: state)) }
+for d in all3 { print(reportLine(d, wp: finalWp(d), state: state)) }
 let otherProblems = problems.filter { $0.contains("untouched") || $0.contains("changed to") }
 print("other displays (\(others.count)): " + (otherProblems.isEmpty ? "untouched (geometry + wallpaper verified)" : "CHECK PROBLEMS BELOW"))
 if let st = state, let pk = all3.first(where: { $0.main && $0.isMag })?.portKey, let side = st.sides[pk] {
